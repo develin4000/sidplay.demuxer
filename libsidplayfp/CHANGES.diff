@@ -1,0 +1,799 @@
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/builders/sidlite-builder/sidlite/Filter.cpp b/src/builders/sidlite-builder/sidlite/Filter.cpp
+--- a/src/builders/sidlite-builder/sidlite/Filter.cpp	2026-12-21 13:07:55.173739966 +0100
++++ b/src/builders/sidlite-builder/sidlite/Filter.cpp	2026-12-21 13:29:29.419043218 +0100
+@@ -29,7 +29,9 @@
+ #include "sl_settings.h"
+ 
+ #include <map>
++#ifndef SIDPLAY_DEMUXER
+ #include <mutex>
++#endif
+ #include <cstdlib>
+ #include <cmath>
+ 
+@@ -157,15 +159,19 @@
+ using co_tab_t = std::array<unsigned short, CF_LEN>;
+ using co_cache_t = std::map<unsigned short, co_tab_t>;
+ 
++#ifndef SIDPLAY_DEMUXER     // sidplay.demuxer: members of Filter, see Filter.h
+ static co_cache_t CUTOFF_CACHE_8580;
+ static co_cache_t CUTOFF_CACHE_6581;
+ static std::mutex CUTOFF_CACHE_Lock;
++#endif
+ 
+ void Filter::rebuildCutoffTables(unsigned short samplerate)
+ {
+     constexpr int Magnitude = (1 << CRSID_FILTERTABLE_RESOLUTION);
+ 
++#ifndef SIDPLAY_DEMUXER
+     std::lock_guard<std::mutex> lock(CUTOFF_CACHE_Lock);
++#endif
+ 
+     //8580
+     {
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/builders/sidlite-builder/sidlite/Filter.h b/src/builders/sidlite-builder/sidlite/Filter.h
+--- a/src/builders/sidlite-builder/sidlite/Filter.h	2026-12-21 13:07:55.173739966 +0100
++++ b/src/builders/sidlite-builder/sidlite/Filter.h	2026-12-21 13:29:29.418414193 +0100
+@@ -23,6 +23,11 @@
+ #ifndef SIDLITE_FILTER_H
+ #define SIDLITE_FILTER_H
+ 
++#ifdef SIDPLAY_DEMUXER
++#  include <array>
++#  include <map>
++#endif
++
+ namespace SIDLite
+ {
+ 
+@@ -46,6 +51,14 @@
+     unsigned short *CutoffMul8580;
+     unsigned short *CutoffMul6581;
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: the cutoff table caches belong to each filter, in
++    // place of global ones. The class runs no static constructors, and a
++    // global cache would outlive the memory pools of port/sp_rt.h.
++    std::map<unsigned short, std::array<unsigned short, 0x800>> CUTOFF_CACHE_8580;
++    std::map<unsigned short, std::array<unsigned short, 0x800>> CUTOFF_CACHE_6581;
++#endif
++
+     signed int     PrevVolume; // lowpass-filtered version of Volume-band register
+     int            PrevLowPass;
+     int            PrevBandPass;
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/builders/sidlite-builder/sidlite-builder.cpp b/src/builders/sidlite-builder/sidlite-builder.cpp
+--- a/src/builders/sidlite-builder/sidlite-builder.cpp	2026-12-21 13:07:55.173461371 +0100
++++ b/src/builders/sidlite-builder/sidlite-builder.cpp	2026-12-21 13:18:30.555239444 +0100
+@@ -53,7 +53,11 @@
+ // Create a new sid emulation.
+ libsidplayfp::sidemu* SIDLiteBuilder::create()
+ {
++    // sidplay.demuxer: no exceptions. When memory runs out, operator new
++    // throws "out of memory" with sp_throw() (port/sp_rt.cpp), past here.
++#ifndef SIDPLAY_DEMUXER
+     try
++#endif
+     {
+         auto sid = new libsidplayfp::SIDLiteEmu(this);
+         /*if (m_config->filter6581Curve.has_value())
+@@ -66,12 +70,14 @@
+             sid->combinedWaveforms(m_config->cws.value());*/
+         return sid;
+     }
++#ifndef SIDPLAY_DEMUXER
+     catch (std::bad_alloc const &)
+     {
+         // Memory alloc failed
+         m_errorBuffer.assign(name()).append(" ERROR: Unable to create SIDLite object");
+         return nullptr;
+     }
++#endif
+ 
+ }
+ 
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/c64/c64.h b/src/c64/c64.h
+--- a/src/c64/c64.h	2026-12-21 13:07:55.176017784 +0100
++++ b/src/c64/c64.h	2026-12-21 13:17:49.914760443 +0100
+@@ -218,6 +218,12 @@
+     void reset();
+     void resetCpu() { cpu.reset(); }
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: in place of the CPU's haltInstruction exception
++    bool cpuHalted() const { return cpu.isHalted(); }
++    const char *cpuHaltMessage() const { return cpu.haltMessage(); }
++#endif
++
+     /**
+      * Set the c64 model.
+      */
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/c64/CPU/mos6510.cpp b/src/c64/CPU/mos6510.cpp
+--- a/src/c64/CPU/mos6510.cpp	2026-12-21 13:07:55.175519983 +0100
++++ b/src/c64/CPU/mos6510.cpp	2026-12-21 13:17:58.342936761 +0100
+@@ -32,8 +32,12 @@
+ 
+ #include "sidcxx11.h"
+ 
+-#include <iomanip>
+-#include <sstream>
++#ifdef SIDPLAY_DEMUXER
++#  include <cstring>    // sidplay.demuxer: no string streams
++#else
++#  include <iomanip>
++#  include <sstream>
++#endif
+ 
+ // Uncomment to debug the opcode table setup
+ //#define COMMAND_TABLE
+@@ -1299,6 +1303,29 @@
+ 
+ void MOS6510::invalidOpcode()
+ {
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: no exception. The CPU locks up, as the real one does:
++    // this cycle runs again every cycle until a reset. Player::play() sees
++    // the CPU halted and fails with the same message upstream throws.
++    if (!halted)
++    {
++        static const char hex[] = "0123456789abcdef";
++        static const char text[] = "Illegal instruction $__ at address $____";
++        const unsigned int op = (cycleCount >> 3) & 0xff;
++        const unsigned int pc = (Register_ProgramCounter - 1) & 0xffff;
++
++        static_assert(sizeof(text) <= sizeof(haltMsg), "haltMsg too small");
++        std::memcpy(haltMsg, text, sizeof(text));
++        haltMsg[21] = hex[op >> 4];
++        haltMsg[22] = hex[op & 15];
++        haltMsg[36] = hex[pc >> 12];
++        haltMsg[37] = hex[(pc >> 8) & 15];
++        haltMsg[38] = hex[(pc >> 4) & 15];
++        haltMsg[39] = hex[pc & 15];
++        halted = true;
++    }
++    cycleCount--;
++#else
+     std::ostringstream msg;
+     msg << std::setfill('0')
+         << "Illegal instruction $"
+@@ -1306,6 +1333,7 @@
+         << " at address $"
+         << std::setw(4) << (Register_ProgramCounter-1);
+     throw haltInstruction(msg.str());
++#endif
+ }
+ 
+ 
+@@ -2175,6 +2203,10 @@
+     // Reset Cycle Count
+     cycleCount = (BRKn << 3) + 6; // fetchNextOpcode
+ 
++#ifdef SIDPLAY_DEMUXER
++    halted = false;     // sidplay.demuxer
++#endif
++
+ 
+     if (cpu_debug) UNLIKELY
+     {
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/c64/CPU/mos6510.h b/src/c64/CPU/mos6510.h
+--- a/src/c64/CPU/mos6510.h	2026-12-21 13:07:55.175519983 +0100
++++ b/src/c64/CPU/mos6510.h	2026-12-21 13:17:58.342156532 +0100
+@@ -128,6 +128,12 @@
+     /// Current instruction and subcycle within instruction
+     int cycleCount;
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: an illegal instruction halts the CPU, no exception
++    bool halted;
++    char haltMsg[48];
++#endif
++
+     /// When IRQ was triggered. -MAX means "during some previous instruction", MAX means "no IRQ"
+     int interruptCycle;
+ 
+@@ -333,6 +339,12 @@
+     void debug(bool enable, FILE *out);
+     void setRDY(bool newRDY);
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: in place of the haltInstruction exception
++    bool isHalted() const { return halted; }
++    const char *haltMessage() const { return haltMsg; }
++#endif
++
+     // Non-standard functions
+     void triggerRST();
+     void triggerNMI();
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/player.cpp b/src/player.cpp
+--- a/src/player.cpp	2026-12-21 13:07:55.176906625 +0100
++++ b/src/player.cpp	2026-12-21 13:48:43.533375938 +0100
+@@ -32,6 +32,8 @@
+ 
+ #include "sidcxx11.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include <cmath>
+ #include <ctime>
+ 
+@@ -130,7 +132,7 @@
+     const uint_least32_t size = static_cast<uint_least32_t>(tuneInfo->loadAddr()) + tuneInfo->c64dataLen() - 1;
+     if (size > 0xffff) UNLIKELY
+     {
+-        throw configError(ERR_UNSUPPORTED_SIZE);
++        sp_throw(ERR_UNSUPPORTED_SIZE);
+     }
+ 
+     uint_least16_t powerOnDelay = m_cfg.powerOnDelay;
+@@ -163,7 +165,7 @@
+     psiddrv driver(m_tune->getInfo());
+     if (!driver.drvReloc()) UNLIKELY
+     {
+-        throw configError(driver.errorString());
++        sp_throw(driver.errorString());
+     }
+ 
+     m_info.m_driverAddr = driver.driverAddr();
+@@ -174,7 +176,7 @@
+ 
+     if (!m_tune->placeSidTuneInC64mem(m_c64.getMemInterface())) UNLIKELY
+     {
+-        throw configError(m_tune->statusString());
++        sp_throw(m_tune->statusString());
+     }
+ 
+     m_c64.resetCpu();
+@@ -280,10 +282,24 @@
+         cycles = MAX_CYCLES;
+     }
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: the CPU halts on an illegal instruction, no exception
++    {
++        for (unsigned int i = 0; i < cycles;)
++            i += m_c64.clock(cycles - i);
++
++        if (m_c64.cpuHalted()) UNLIKELY
++        {
++            // error() gives the CPU's message: no std::string copy, which
++            // would allocate memory while playing
++            return -1;
++        }
++#else
+     try
+     {
+         for (unsigned int i = 0; i < cycles;)
+             i += m_c64.clock(cycles - i);
++#endif
+ 
+         int sampleCount = 0;
+         for (sidemu *s: m_chips)
+@@ -303,23 +319,30 @@
+         }
+         return sampleCount;
+     }
++#ifndef SIDPLAY_DEMUXER
+     catch (MOS6510::haltInstruction const &ill)
+     {
+         m_errorString = ill.message();
+         return -1;
+     }
++#endif
+ }
+ 
+ bool Player::reset()
+ {
+-    try
++    // sidplay.demuxer: SP_TRY in place of try, and no return inside it
++    volatile bool ok = false;
++
++    SP_TRY
+     {
+         initialise();
+-        return true;
++        ok = true;
+     }
+-    catch (configError const &) {
+-        return false;
++    SP_CATCH(e) {
+     }
++    SP_END
++
++    return ok;
+ }
+ 
+ c64::cia_model_t getCiaModel(SidConfig::cia_model_t model)
+@@ -353,7 +376,8 @@
+     {
+         const SidTuneInfo* tuneInfo = m_tune->getInfo();
+ 
+-        try
++        // sidplay.demuxer: SP_TRY in place of try
++        SP_TRY
+         {
+             releaseChips();
+ 
+@@ -402,10 +426,10 @@
+             // Configure, setup and install C64 environment/events
+             initialise();
+         }
+-        catch (configError const &e)
++        SP_CATCH(e)
+         {
+             releaseChips();
+-            m_errorString = e.message();
++            m_errorString = e;
+             m_cfg.sidEmulation = nullptr;
+             if (&m_cfg != &cfg)
+             {
+@@ -413,6 +437,7 @@
+             }
+             return false;
+         }
++        SP_END
+     }
+ 
+     // Update Configuration
+@@ -584,7 +609,7 @@
+         sidemu *emu = builder->lock(m_c64.getEventScheduler(), userModel, digiboost);
+         if (!emu) UNLIKELY
+         {
+-            throw configError(builder->error());
++            sp_throw(builder->error());
+         }
+ 
+ 
+@@ -608,11 +633,11 @@
+                 sidemu *extraEmu = builder->lock(m_c64.getEventScheduler(), extraUserModel, digiboost);
+                 if (!extraEmu) UNLIKELY
+                 {
+-                    throw configError(builder->error());
++                    sp_throw(builder->error());
+                 }
+ 
+                 if (!m_c64.addExtraSid(extraEmu, extraSidAddresses[i])) UNLIKELY
+-                    throw configError(ERR_UNSUPPORTED_SID_ADDR);
++                    sp_throw(ERR_UNSUPPORTED_SID_ADDR);
+ 
+                 m_chips.push_back(extraEmu);
+                 m_info.m_sidModels.push_back(getSidModel(extraUserModel));
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/player.h b/src/player.h
+--- a/src/player.h	2026-12-21 13:07:55.176906625 +0100
++++ b/src/player.h	2026-12-21 13:48:43.533567773 +0100
+@@ -153,7 +153,12 @@
+ 
+     void filter(unsigned int sidNum, bool enable);
+ 
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: the CPU's message after it halted (see play())
++    const char *error() const { return m_c64.cpuHalted() ? m_c64.cpuHaltMessage() : m_errorString.c_str(); }
++#else
+     const char *error() const { return m_errorString.c_str(); }
++#endif
+ 
+     void setKernal(const uint8_t* rom);
+     void setBasic(const uint8_t* rom);
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidplayfp/SidTune.cpp b/src/sidplayfp/SidTune.cpp
+--- a/src/sidplayfp/SidTune.cpp	2026-12-21 13:07:55.177725281 +0100
++++ b/src/sidplayfp/SidTune.cpp	2026-12-21 13:17:10.797915322 +0100
+@@ -22,6 +22,8 @@
+ 
+ #include "sidtune/SidTuneBase.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include "sidcxx11.h"
+ 
+ using namespace libsidplayfp;
+@@ -84,36 +86,40 @@
+ 
+ void SidTune::load(LoaderFunc loader, const char* fileName, bool separatorIsSlash)
+ {
+-    try
++    // sidplay.demuxer: SP_TRY in place of try
++    SP_TRY
+     {
+         delete tune;
+         tune = SidTuneBase::load(loader, fileName, fileNameExtensions, separatorIsSlash);
+         m_status = true;
+         m_statusString = MSG_NO_ERRORS;
+     }
+-    catch (loadError const &e)
++    SP_CATCH(e)
+     {
+         tune = nullptr;
+         m_status = false;
+-        m_statusString = e.message();
++        m_statusString = e;
+     }
++    SP_END
+ }
+ 
+ void SidTune::read(const uint_least8_t* sourceBuffer, uint_least32_t bufferLen)
+ {
+-    try
++    // sidplay.demuxer: SP_TRY in place of try
++    SP_TRY
+     {
+         delete tune;
+         tune = SidTuneBase::read(sourceBuffer, bufferLen);
+         m_status = true;
+         m_statusString = MSG_NO_ERRORS;
+     }
+-    catch (loadError const &e)
++    SP_CATCH(e)
+     {
+         tune = nullptr;
+         m_status = false;
+-        m_statusString = e.message();
++        m_statusString = e;
+     }
++    SP_END
+ }
+ 
+ unsigned int SidTune::selectSong(unsigned int songNum)
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidtune/MUS.cpp b/src/sidtune/MUS.cpp
+--- a/src/sidtune/MUS.cpp	2026-12-21 13:07:55.177725281 +0100
++++ b/src/sidtune/MUS.cpp	2026-12-21 13:16:56.140544998 +0100
+@@ -22,6 +22,8 @@
+ 
+ #include "MUS.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include <memory>
+ 
+ #include "sidplayfp/SidTuneInfo.h"
+@@ -124,7 +126,7 @@
+     const uint_least32_t freeSpace = endian_16(player1[1], player1[0]) - SIDTUNE_MUS_DATA_ADDR;
+     if ((mergeLen - 4) > freeSpace)
+     {
+-        throw loadError(ERR_SIZE_EXCEEDED);
++        sp_throw(ERR_SIZE_EXCEEDED);
+     }
+ 
+     if (!strBuf.empty() && info->getSidChips() > 1)
+@@ -212,7 +214,7 @@
+         || (info->m_relocStartPage != 0)
+         || (info->m_relocPages != 0))
+     {
+-        throw loadError(ERR_INVALID);
++        sp_throw(ERR_INVALID);
+     }
+ 
+     {
+@@ -221,7 +223,7 @@
+         {
+             if (m_songSpeed[i] != SidTuneInfo::SPEED_CIA_1A)
+             {
+-                throw loadError(ERR_INVALID);
++                sp_throw(ERR_INVALID);
+             }
+         }
+     }
+@@ -248,7 +250,7 @@
+     if (!strBuf.empty())
+     {
+         if (!detect(&strBuf[0], strBuf.size(), voice3Index))
+-            throw loadError(ERR_2ND_INVALID);
++            sp_throw(ERR_2ND_INVALID);
+         spPet.setBuffer(&strBuf[0], strBuf.size());
+         stereo = true;
+     }
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidtune/p00.cpp b/src/sidtune/p00.cpp
+--- a/src/sidtune/p00.cpp	2026-12-21 13:07:55.178260453 +0100
++++ b/src/sidtune/p00.cpp	2026-12-21 13:16:56.161424976 +0100
+@@ -22,6 +22,8 @@
+ 
+ #include "p00.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include <cctype>
+ #include <cstdint>
+ #include <cstring>
+@@ -135,10 +137,10 @@
+ 
+     // File types current supported
+     if (type != X00Format::PRG)
+-        throw loadError("Not a PRG inside X00");
++        sp_throw("Not a PRG inside X00");
+ 
+     if (bufLen < sizeof(X00Header) + 2)
+-        throw loadError(ERR_TRUNCATED);
++        sp_throw(ERR_TRUNCATED);
+ 
+     std::unique_ptr<p00> tune(new p00());
+     tune->load(format, &pHeader);
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidtune/prg.cpp b/src/sidtune/prg.cpp
+--- a/src/sidtune/prg.cpp	2026-12-21 13:07:55.178260453 +0100
++++ b/src/sidtune/prg.cpp	2026-12-21 13:16:56.151242795 +0100
+@@ -22,6 +22,8 @@
+ 
+ #include "prg.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include <memory>
+ 
+ #include "sidplayfp/SidTuneInfo.h"
+@@ -46,7 +48,7 @@
+ 
+     if (dataBuf.size() < 2)
+     {
+-        throw loadError(ERR_TRUNCATED);
++        sp_throw(ERR_TRUNCATED);
+     }
+ 
+     std::unique_ptr<prg> tune(new prg());
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidtune/PSID.cpp b/src/sidtune/PSID.cpp
+--- a/src/sidtune/PSID.cpp	2026-12-21 13:07:55.178260453 +0100
++++ b/src/sidtune/PSID.cpp	2026-12-21 13:16:56.129820812 +0100
+@@ -23,6 +23,8 @@
+ 
+ #include "PSID.h"
+ 
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
++
+ #include <cstring>
+ #include <string>
+ #include <memory>
+@@ -178,7 +180,7 @@
+ 
+     const unsigned int config = multiSidConfig >> 4;
+     if (config > 6)
+-        throw loadError(TXT_V5_RESERVED_SID_CONFIG);
++        sp_throw(TXT_V5_RESERVED_SID_CONFIG);
+ 
+     static const unsigned int steps[7][2] =
+     {
+@@ -216,13 +218,13 @@
+             break;
+ 
+         if (fmOpl && address >= 0xdf00)
+-            throw loadError(TXT_V5_FMOPL_OVERLAP);
++            sp_throw(TXT_V5_FMOPL_OVERLAP);
+ 
+         addresses.push_back(address);
+     }
+ 
+     if (addresses.size() < count)
+-        throw loadError(TXT_V5_TOO_MANY_SIDS);
++        sp_throw(TXT_V5_TOO_MANY_SIDS);
+ }
+ 
+ /**
+@@ -483,7 +485,7 @@
+     // accessed.
+     if (dataBuf.size() < (psid_headerSize + 2))
+     {
+-        throw loadError(ERR_TRUNCATED);
++        sp_throw(ERR_TRUNCATED);
+     }
+ 
+     // Read v1 fields
+@@ -506,7 +508,7 @@
+     {
+         if (dataBuf.size() < (psidv2_headerSize + 2))
+         {
+-            throw loadError(ERR_TRUNCATED);
++            sp_throw(ERR_TRUNCATED);
+         }
+ 
+         // Read v2/3/4 fields
+@@ -536,7 +538,7 @@
+        case 5:
+            break;
+        default:
+-           throw loadError(TXT_UNKNOWN_PSID);
++           sp_throw(TXT_UNKNOWN_PSID);
+        }
+        info->m_formatString = TXT_FORMAT_PSID;
+     }
+@@ -550,7 +552,7 @@
+        case 5:
+            break;
+        default:
+-           throw loadError(TXT_UNKNOWN_RSID);
++           sp_throw(TXT_UNKNOWN_RSID);
+        }
+        info->m_formatString = TXT_FORMAT_RSID;
+        compatibility = SidTuneInfo::COMPATIBILITY_R64;
+@@ -647,7 +649,7 @@
+                 const size_t tableLen = songs * 4;
+                 if (dataBuf.size() < pHeader.data || (dataBuf.size() - pHeader.data) < tableLen)
+                 {
+-                    throw loadError(TXT_V5_SONGLENGTHS_TRUNCATED);
++                    sp_throw(TXT_V5_SONGLENGTHS_TRUNCATED);
+                 }
+ 
+                 const uint8_t *table = &dataBuf[dataBuf.size() - tableLen];
+@@ -690,7 +692,7 @@
+             || (info->m_playAddr != 0)
+             || (speed != 0))
+         {
+-            throw loadError(ERR_INVALID);
++            sp_throw(ERR_INVALID);
+         }
+ 
+         // Real C64 tunes appear as CIA
+@@ -711,7 +713,7 @@
+     }
+ 
+     if (musPlayer)
+-        throw loadError("Compute!'s Sidplayer MUS data is not supported yet"); // TODO
++        sp_throw("Compute!'s Sidplayer MUS data is not supported yet"); // TODO
+ }
+ 
+ const char *PSID::createMD5(char *md5)
+diff -ru -x '*.o' -x sidversion.h -x sl_defs.h a/src/sidtune/SidTuneBase.cpp b/src/sidtune/SidTuneBase.cpp
+--- a/src/sidtune/SidTuneBase.cpp	2026-12-21 13:07:55.178260453 +0100
++++ b/src/sidtune/SidTuneBase.cpp	2026-12-21 13:39:53.891686957 +0100
+@@ -24,11 +24,17 @@
+ 
+ #include <cstring>
+ #include <climits>
++#ifndef SIDPLAY_DEMUXER      // sidplay.demuxer: no streams (a static constructor)
+ #include <iostream>
+ #include <iomanip>
++#endif
+ #include <algorithm>
+ #include <iterator>
++#ifndef SIDPLAY_DEMUXER
+ #include <fstream>
++#endif
++
++#include "sp_except.h"  // sidplay.demuxer: no C++ exceptions, see port/sp_except.h
+ 
+ #include "SmartPtr.h"
+ #include "SidTuneTools.h"
+@@ -174,6 +180,12 @@
+ 
+ void SidTuneBase::loadFile(const char* fileName, buffer_t& bufferRef)
+ {
++#ifdef SIDPLAY_DEMUXER
++    // sidplay.demuxer: no file streams, tunes are read from memory.
++    (void)fileName;
++    (void)bufferRef;
++    sp_throw(ERR_CANT_OPEN_FILE);
++#else
+     std::ifstream inFile(fileName, std::ifstream::binary);
+ 
+     if (!inFile.is_open())
+@@ -211,6 +223,7 @@
+     inFile.close();
+ 
+     bufferRef.swap(fileBuf);
++#endif
+ }
+ 
+ SidTuneBase::SidTuneBase() :
+@@ -252,13 +265,13 @@
+ {
+     if (buffer == nullptr || bufferLen == 0)
+     {
+-        throw loadError(ERR_EMPTY);
++        sp_throw(ERR_EMPTY);
+     }
+ 
+     const uint_least32_t maxLen = isPsidV5(buffer, bufferLen) ? MAX_FILELEN + MAX_V5_TRAILERLEN : MAX_FILELEN;
+     if (bufferLen > maxLen)
+     {
+-        throw loadError(ERR_FILE_TOO_LONG);
++        sp_throw(ERR_FILE_TOO_LONG);
+     }
+ 
+     buffer_t buf1(buffer, buffer + bufferLen);
+@@ -266,7 +279,7 @@
+     // Here test for the possible single file formats.
+     std::unique_ptr<SidTuneBase> s(PSID::load(buf1));
+     if (s.get() == nullptr) s.reset(MUS::load(buf1, true));
+-    if (s.get() == nullptr) throw loadError(ERR_UNRECOGNIZED_FORMAT);
++    if (s.get() == nullptr) sp_throw(ERR_UNRECOGNIZED_FORMAT);
+ 
+     s->acceptSidTune("-", "-", buf1, false);
+     return s.release();
+@@ -296,7 +309,7 @@
+ 
+     // Check that offset is inside file limits
+     if ((m_fileOffset + m_trailerLen) > buf.size())
+-        throw loadError(ERR_TRUNCATED);
++        sp_throw(ERR_TRUNCATED);
+ 
+     // Fix bad sidtune set up.
+     if (info->m_songs > MAX_SONGS)
+@@ -323,11 +336,11 @@
+ 
+     if (checkRelocInfo() == false)
+     {
+-        throw loadError(ERR_BAD_RELOC);
++        sp_throw(ERR_BAD_RELOC);
+     }
+     if (checkCompatibility() == false)
+     {
+-         throw loadError(ERR_BAD_ADDR);
++         sp_throw(ERR_BAD_ADDR);
+     }
+ 
+     if (info->m_dataFileLen >= 2)
+@@ -341,11 +354,11 @@
+     // Check the size of the data.
+     if (info->m_c64dataLen > MAX_MEMORY)
+     {
+-        throw loadError(ERR_DATA_TOO_LONG);
++        sp_throw(ERR_DATA_TOO_LONG);
+     }
+     else if (info->m_c64dataLen == 0)
+     {
+-        throw loadError(ERR_EMPTY);
++        sp_throw(ERR_EMPTY);
+     }
+ 
+     m_cache.swap(buf);
+@@ -390,7 +403,10 @@
+                 // Do not load the first file again if names are equal.
+                 if (!stringutils::equal(fileName, fileName2.data(), fileName2.size()))
+                 {
+-                    try
++                    // sidplay.demuxer: SP_TRY in place of try, and no return inside it
++                    SidTuneBase* volatile found = nullptr;
++
++                    SP_TRY
+                     {
+                         buffer_t fileBuf2;
+ 
+@@ -402,7 +418,7 @@
+                             if (s2.get() != nullptr)
+                             {
+                                 s2->acceptSidTune(fileName2.c_str(), fileName, fileBuf2, separatorIsSlash);
+-                                return s2.release();
++                                found = s2.release();
+                             }
+                         }
+                         else
+@@ -411,13 +427,17 @@
+                             if (s2.get() != nullptr)
+                             {
+                                 s2->acceptSidTune(fileName, fileName2.c_str(), fileBuf1, separatorIsSlash);
+-                                return s2.release();
++                                found = s2.release();
+                             }
+                         }
+                     // The first tune loaded ok, so ignore errors on the
+                     // second tune, may find an ok one later
+                     }
+-                    catch (loadError const &) {}
++                    SP_CATCH(msg) {}
++                    SP_END
++
++                    if (found != nullptr)
++                        return found;
+                 }
+                 n++;
+             }
+@@ -425,7 +445,7 @@
+     }
+     if (s.get() == nullptr) s.reset(p00::load(fileName, fileBuf1));
+     if (s.get() == nullptr) s.reset(prg::load(fileName, fileBuf1));
+-    if (s.get() == nullptr) throw loadError(ERR_UNRECOGNIZED_FORMAT);
++    if (s.get() == nullptr) sp_throw(ERR_UNRECOGNIZED_FORMAT);
+ 
+     s->acceptSidTune(fileName, nullptr, fileBuf1, separatorIsSlash);
+     return s.release();
+@@ -513,7 +533,7 @@
+     {
+         if (info->m_c64dataLen < 2)
+         {
+-            throw loadError(ERR_CORRUPT);
++            sp_throw(ERR_CORRUPT);
+         }
+ 
+         info->m_loadAddr = endian_16(*(c64data+1), *c64data);
+@@ -525,7 +545,7 @@
+     {
+         if (info->m_initAddr != 0)
+         {
+-            throw loadError(ERR_BAD_ADDR);
++            sp_throw(ERR_BAD_ADDR);
+         }
+     }
+     else if (info->m_initAddr == 0)
